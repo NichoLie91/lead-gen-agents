@@ -101,15 +101,18 @@ backoff, and a persisted budget that survives across ephemeral Actions jobs.
 - **Gemini**: two model tiers over (up to) two keys. `GEMINI_API_KEY_2`
   (optional) round-robins every LLM call across both keys — splitting load and
   roughly doubling the free-tier daily quota. Every call runs a **failover
-  chain**: key1 → key2 on the role's model, then the always-current alias on
+  chain**: key1 → key2 on the role's model, then the `GEMINI_MODEL` tier on
   both keys, so a quota-exhausted key or model falls through automatically
   instead of silencing the bot. `GEMINI_MODEL_FAST` (quick
   judgment: Atlas queries, Scout rationale, Enrichment extraction, Followups,
   Inbound) and `GEMINI_MODEL_PRO` (heavier writing: outreach drafts + the Lead
-  Agent brain) both default to `gemini-flash-latest` — the always-current
-  alias (the `gemini-3.5-flash` free-tier quota is 20 req/day/project and
-  gets exhausted; preview/pro models stay quota-blocked on free-tier keys).
-  Override the roles via repo variables whenever a key gets higher-tier access.
+  Agent brain) both default to `gemini-flash-latest`, the always-current alias
+  that carries the free-tier quota. `GEMINI_MODEL` defaults to the pinned
+  `gemini-flash-lite-latest` and MUST stay a different model: on 2026-12-02 the alias
+  returned 503 UNAVAILABLE under load, and because no distinct fallback was
+  configured every attempt hit the same saturated model and each call came
+  back empty. Override the roles via repo variables whenever a key gets
+  higher-tier access.
 
 ## Local development
 

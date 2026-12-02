@@ -58,13 +58,17 @@ def test_pool_role_picks_model(monkeypatch):
     settings = Settings(gemini_api_key="k1", gemini_api_key_2="k2")
     GeminiPool(settings, role="pro")
     GeminiPool(settings, role="fast")
-    # fast == pro == the always-current alias -> NO fallback clients built.
+    # fast == pro == the always-current alias; the distinct fallback tier
+    # (gemini_model, the reliable lite model) is built per key and trails it —
+    # a single saturated model must never be the only thing in the chain.
     assert captured == [
         ("k1", "gemini-flash-latest"), ("k2", "gemini-flash-latest"),
+        ("k1", "gemini-flash-lite-latest"), ("k2", "gemini-flash-lite-latest"),
         ("k1", "gemini-flash-latest"), ("k2", "gemini-flash-latest"),
+        ("k1", "gemini-flash-lite-latest"), ("k2", "gemini-flash-lite-latest"),
     ]
-    # Per-role overrides win; the always-current alias trails as the fallback
-    # MODEL for each key (chain: k1/pro-x, k2/pro-x, k1/alias, k2/alias, ...).
+    # Per-role overrides win; the fallback tier trails each role model for each
+    # key (chain: k1/pro-x, k2/pro-x, k1/lite, k2/lite, ...).
     settings = Settings(gemini_api_key="k1", gemini_api_key_2="k2",
                         gemini_model_fast="fast-x", gemini_model_pro="pro-x")
     captured.clear()
@@ -72,9 +76,9 @@ def test_pool_role_picks_model(monkeypatch):
     GeminiPool(settings, role="fast")
     assert captured == [
         ("k1", "pro-x"), ("k2", "pro-x"),
-        ("k1", "gemini-flash-latest"), ("k2", "gemini-flash-latest"),
+        ("k1", "gemini-flash-lite-latest"), ("k2", "gemini-flash-lite-latest"),
         ("k1", "fast-x"), ("k2", "fast-x"),
-        ("k1", "gemini-flash-latest"), ("k2", "gemini-flash-latest"),
+        ("k1", "gemini-flash-lite-latest"), ("k2", "gemini-flash-lite-latest"),
     ]
 
 
@@ -87,7 +91,9 @@ def test_pool_uses_only_configured_keys(monkeypatch):
 
     monkeypatch.setattr("src.core.llm.GeminiClient", fake_client)
     GeminiPool(Settings(gemini_api_key="only-one"), role="fast")
-    assert captured == ["only-one"]
+    # One client per model tier, both on the one configured key.
+    assert set(captured) == {"only-one"}
+    assert len(captured) == 2
 
 
 def test_usage_records_and_rings(tmp_path):
@@ -173,6 +179,47 @@ def test_pool_model_fallback_chain():
     pool = GeminiPool(clients=[a, b], fallback_clients=[c])
     assert asyncio.run(pool.complete("x")) == "C:ok"
     assert a.calls == 1 and b.calls == 1 and c.calls == 1
+
+
+class StalledClient(FakeClient):
+    """FakeClient whose call burns the whole per-attempt ceiling (SDK stall)."""
+
+    def __init__(self, name: str, model: str = "gemini-flash-latest"):
+        super().__init__(name)
+        self._model = model
+        self.timed_out = False
+
+    async def complete(self, prompt: str) -> str:
+        self.calls += 1
+        self.timed_out = True
+        self.error_kind = "transient"
+        self.last_error = "timeout after 20s"
+        return ""
+
+
+def test_a_stall_does_not_re_burn_the_ceiling_on_the_second_key():
+    """A stall is the MODEL hanging, not the key: in the December outage both
+    keys hung on the same model, so paying the ceiling twice (90s) bought
+    nothing. The fallback model must get its turn after ONE ceiling."""
+    a, b = StalledClient("A"), StalledClient("B")
+    c = FakeClient("C")
+    c._model = "gemini-flash-lite-latest"
+    pool = GeminiPool(clients=[a, b], fallback_clients=[c])
+    assert asyncio.run(pool.complete("x")) == "C:ok"
+    assert a.calls == 1
+    assert b.calls == 0, "the sibling key just repeats the same wait for the same model"
+    assert c.calls == 1
+
+
+def test_a_fast_error_still_tries_the_second_key():
+    """Only a stall skips the sibling key: an instant 503 is worth one retry,
+    and it costs no waiting time."""
+    a = FailClient("A", error_kind="transient", fail_times=1)
+    b = FailClient("B", fail_times=0)
+    a._model = b._model = "gemini-flash-latest"
+    pool = GeminiPool(clients=[a, b])
+    assert asyncio.run(pool.complete("x")) == "B:ok"
+    assert a.calls == 1 and b.calls == 1
 
 
 def test_pool_records_fallback_outcome(tmp_path):
@@ -318,3 +365,152 @@ def test_a_stalled_gemini_call_times_out_instead_of_hanging(monkeypatch):
     assert asyncio.run(client.complete("prompt")) == ""
     assert client.error_kind == "transient", "a timeout must let the pool fail over"
     assert "timeout" in (client.last_error or "")
+
+
+# ---------- secondary provider: OpenAI-compatible fallback (NVIDIA NIM) ----------
+
+
+def test_pool_appends_secondary_provider_but_never_rotates_it(monkeypatch):
+    """The OpenAI-compatible key is built from settings and sits LAST: with
+    Gemini answering, it is never called (it has its own cap to preserve)."""
+    captured: list[tuple[str, str]] = []
+
+    def fake_gemini(api_key: str, model: str):
+        captured.append((api_key, model))
+        return FakeClient(api_key)
+
+    from src.core import llm
+
+    secondary = FakeClient("NV")
+    secondary.key_label = "nvidia"
+    monkeypatch.setattr("src.core.llm.GeminiClient", fake_gemini)
+    monkeypatch.setattr(llm, "OpenAICompatClient", lambda *a, **kw: secondary)
+    settings = Settings(gemini_api_key="k1", gemini_api_key_2="k2",
+                        nvidia_api_key="nv")
+    pool = GeminiPool(settings, role="fast")
+    assert captured == [("k1", "gemini-flash-latest"),
+                        ("k2", "gemini-flash-latest"),
+                        ("k1", "gemini-flash-lite-latest"),
+                        ("k2", "gemini-flash-lite-latest")]
+    assert [c.key_label for c in pool._secondary] == ["nvidia"]
+    for _ in range(4):
+        assert asyncio.run(pool.complete("x")).endswith(":ok")
+    assert [c.calls for c in pool._clients] == [2, 2]  # load split unchanged
+    assert secondary.calls == 0  # secondary never leads, never rotated in
+
+
+def test_pool_falls_back_to_secondary_provider(tmp_path, monkeypatch):
+    """Both Gemini keys 429 -> the secondary provider serves the call, and the
+    /usage dashboard attributes it to `nvidia`, not a Gemini key slot."""
+    from src.core import llm
+
+    monkeypatch.setattr("src.core.llm.GeminiClient",
+                        lambda key, model: FailClient(key, error_kind="quota"))
+
+    def fake_secondary(key: str, model: str, base_url: str = ""):
+        client = FakeClient("NV")
+        client.key_label = "nvidia"
+        client._model = model
+        return client
+
+    monkeypatch.setattr(llm, "OpenAICompatClient", fake_secondary)
+    usage = LLMUsage(tmp_path / "state")
+    pool = GeminiPool(Settings(gemini_api_key="k1", nvidia_api_key="nv"),
+                      role="pro", usage=usage,
+                      key_state=GeminiKeyState(tmp_path / "state"))
+    assert asyncio.run(pool.complete("x")) == "NV:ok"
+    rec = usage.recent(1)[0]
+    assert rec["key"] == "nvidia"
+    assert rec["model"] == "deepseek-ai/deepseek-v4.1-flash"
+    assert rec["ok"] is True
+
+
+def test_secondary_provider_quota_parks_it(tmp_path, monkeypatch):
+    """A 429 from the secondary provider parks it in the same persisted state
+    file, so later calls never hammer its free tier."""
+    from src.core import llm
+
+    monkeypatch.setattr("src.core.llm.GeminiClient",
+                        lambda key, model: FailClient(key, error_kind="quota"))
+    nv = FailClient("NV", error_kind="quota")
+    nv.key_label = "nvidia"
+    monkeypatch.setattr(llm, "OpenAICompatClient",
+                        lambda key, model, base_url="": nv)
+    state_dir = tmp_path / "state"
+    pool = GeminiPool(Settings(gemini_api_key="k1", nvidia_api_key="nv"),
+                      key_state=GeminiKeyState(state_dir))
+    assert asyncio.run(pool.complete("x")) == ""
+    assert nv.calls == 1
+    assert GeminiKeyState(state_dir).health()["nvidia"]["state"] == "cooling-down"
+    assert asyncio.run(pool.complete("y")) == ""  # parked: not retried
+    assert nv.calls == 1
+
+
+def test_classify_openai_error_maps_failures():
+    import httpx
+
+    from src.core.llm import classify_openai_error
+
+    def err(status: int) -> httpx.HTTPStatusError:
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        return httpx.HTTPStatusError("boom", request=req,
+                                     response=httpx.Response(status, request=req))
+
+    assert classify_openai_error(err(429)) == "quota"
+    assert classify_openai_error(err(404)) == "model"
+    assert classify_openai_error(err(401)) == "auth"
+    assert classify_openai_error(err(503)) == "transient"
+    assert classify_openai_error(err(400)) == "other"
+    assert classify_openai_error(RuntimeError("connection reset")) == "transient"
+
+
+def test_openai_compat_client_parses_reply_and_reports_failures(monkeypatch):
+    """Real parsing/error path with httpx stubbed — no network, no openai SDK."""
+    import httpx
+
+    from src.core.llm import OpenAICompatClient
+
+    req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    seen: list[dict] = []
+
+    def make_client(status: int, payload: dict):
+        class _Client:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                seen.append({"url": url, "auth": (headers or {}).get("Authorization"),
+                             "body": json})
+                return httpx.Response(status, json=payload, request=req)
+
+        return _Client
+
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        make_client(200, {"choices": [{"message": {"content": " hi "}}]}))
+    client = OpenAICompatClient("nv-key", "deepseek-ai/deepseek-v4.1-flash")
+    assert client.available
+    assert asyncio.run(client.complete("prompt")) == "hi"
+    assert seen[0]["url"].endswith("/chat/completions")
+    assert seen[0]["auth"] == "Bearer nv-key"
+    assert seen[0]["body"]["model"] == "deepseek-ai/deepseek-v4.1-flash"
+
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        make_client(429, {"error": "rate limited"}))
+    failed = OpenAICompatClient("nv-key", "m")
+    assert asyncio.run(failed.complete("prompt")) == ""
+    assert failed.error_kind == "quota"
+    assert not OpenAICompatClient("", "m").available
+
+
+def test_settings_load_nvidia_key_and_default_model():
+    s = Settings.load({"NVIDIA_API_KEY": "nv"})
+    assert s.nvidia_api_key == "nv"
+    assert s.nvidia_model == "deepseek-ai/deepseek-v4.1-flash"
+    # empty/absent -> Gemini-only chain, no default provider smuggled in
+    assert Settings.load({"NVIDIA_MODEL": ""}).nvidia_api_key == ""

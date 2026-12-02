@@ -16,14 +16,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 log = logging.getLogger(__name__)
 
 # Hard ceiling on ONE Gemini call. The SDK has no timeout of its own, so a
 # stalled connection used to hang the caller until the whole job died — from
-# Telegram that looks like a dead bot (no reply, ever). 45s is long enough for
-# a full draft and short enough that the pool still fails over inside one
-# poll window.
-LLM_TIMEOUT_SEC = 45.0
+# Telegram that looks like a dead bot (no reply, ever). Measured calls succeed at
+# p50 ~11s, so 20s still fits a normal draft; at the old 45s the two keys burned
+# 90s on the SAME stalled model before the fallback model got a turn.
+LLM_TIMEOUT_SEC = 20.0
+
+# Secondary provider: NVIDIA NIM exposes an OpenAI-compatible chat surface.
+# Called over plain HTTP (httpx is already a dependency) so this repo keeps a
+# single HTTP client instead of pulling in the openai SDK.
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 
 
 def classify_gemini_error(exc: Exception) -> str:
@@ -49,12 +57,39 @@ def classify_gemini_error(exc: Exception) -> str:
     return "other"
 
 
+def classify_openai_error(exc: Exception) -> str:
+    """Categorize an OpenAI-compatible HTTP failure for the pool's chain.
+
+    Same vocabulary as ``classify_gemini_error`` so ``GeminiPool`` can drive
+    both providers identically: ``quota`` (429), ``model`` (404),
+    ``transient`` (5xx, transport, timeout), ``auth`` (401/403) and ``other``
+    (semantic — the only kind that stops the chain).
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    text = str(exc).lower()
+    if status == 429 or "insufficient_quota" in text or "rate limit" in text:
+        return "quota"
+    if status == 404:
+        return "model"
+    if status in (401, 403):
+        return "auth"
+    if status is not None and 500 <= status <= 599:
+        return "transient"
+    if status is None or any(s in text for s in ("timeout", "timed out", "connect")):
+        return "transient"  # no response body reached us: always retryable
+    return "other"
+
+
 class GeminiClient:
     def __init__(self, api_key: str, model: str = "gemini-flash-latest"):
         self._api_key = api_key
         self._model = model
         self._client = None
         # Failure classification from the last call, for the pool's chain.
+        # `timed_out` separates a stall (the MODEL never answered) from an
+        # instant error (429/503), so the pool can stop paying the ceiling
+        # again on the sibling key for the same model.
+        self.timed_out = False
         self.last_error: str | None = None
         self.error_kind: str | None = None
         if api_key:
@@ -72,6 +107,7 @@ class GeminiClient:
     async def complete(self, prompt: str) -> str:
         self.last_error = None
         self.error_kind = None
+        self.timed_out = False
         if not self._client:
             return ""
         try:
@@ -91,6 +127,7 @@ class GeminiClient:
         except TimeoutError:
             self.last_error = f"timeout after {LLM_TIMEOUT_SEC:.0f}s"
             self.error_kind = "transient"
+            self.timed_out = True
             log.warning("Gemini call timed out after %.0fs; failing over",
                         LLM_TIMEOUT_SEC)
             return ""
@@ -98,6 +135,67 @@ class GeminiClient:
             self.last_error = str(exc)[:300]
             self.error_kind = classify_gemini_error(exc)
             log.warning("Gemini call failed (%s): %s", self.error_kind, self.last_error)
+            return ""
+
+
+class OpenAICompatClient:
+    """OpenAI-compatible chat client (NVIDIA NIM in production).
+
+    Duck-types ``GeminiClient`` — ``available``, async ``complete()``,
+    ``last_error`` / ``error_kind`` — so ``GeminiPool`` fails over to it when
+    no Gemini key can serve the call. TEXT ONLY: the pipeline sends prompts,
+    never images. ``key_label`` keeps it out of the key1/key2 dashboard slot.
+    """
+
+    def __init__(self, api_key: str, model: str = NVIDIA_MODEL,
+                 base_url: str = NVIDIA_BASE_URL):
+        self._api_key = api_key
+        self._model = model
+        self._base_url = base_url.rstrip("/")
+        self.key_label = "nvidia"
+        self.timed_out = False
+        self.last_error: str | None = None
+        self.error_kind: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self._api_key)
+
+    async def complete(self, prompt: str) -> str:
+        self.last_error = None
+        self.error_kind = None
+        self.timed_out = False
+        if not self._api_key:
+            return ""
+        try:
+            async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SEC) as client:
+                resp = await asyncio.wait_for(
+                    client.post(
+                        f"{self._base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {self._api_key}"},
+                        json={
+                            "model": self._model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.7,
+                        },
+                    ),
+                    timeout=LLM_TIMEOUT_SEC,
+                )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            return (content or "").strip()
+        except TimeoutError:
+            self.last_error = f"timeout after {LLM_TIMEOUT_SEC:.0f}s"
+            self.error_kind = "transient"
+            self.timed_out = True
+            log.warning("%s call timed out after %.0fs; failing over",
+                        self.key_label, LLM_TIMEOUT_SEC)
+            return ""
+        except Exception as exc:  # 429 / 404 / 5xx / transport — pool retries
+            self.last_error = str(exc)[:300]
+            self.error_kind = classify_openai_error(exc)
+            log.warning("%s call failed (%s): %s", self.key_label,
+                        self.error_kind, self.last_error)
             return ""
 
 
@@ -274,7 +372,12 @@ class GeminiPool:
 
     def __init__(self, settings=None, role: str = "fast", clients: list | None = None,
                  usage: LLMUsage | None = None, fallback_clients: list | None = None,
+                 secondary_clients: list | None = None,
                  key_state: GeminiKeyState | None = None):
+        # A separate provider, tried LAST and never rotated into the Gemini load
+        # split (it has its own free-tier cap, so it must not eat the round-robin).
+        self._secondary = (list(secondary_clients)
+                           if secondary_clients is not None else [])
         if clients is not None:
             self._clients = list(clients)
             self._fallback = list(fallback_clients) if fallback_clients is not None else []
@@ -288,6 +391,15 @@ class GeminiPool:
                 self._fallback = [GeminiClient(k, fallback) for k in keys]
             else:
                 self._fallback = []
+            # Optional OpenAI-compatible secondary key. Absent -> the chain is
+            # exactly what it was before (Gemini-only).
+            nvidia_key = getattr(settings, "nvidia_api_key", "")
+            if nvidia_key:
+                self._secondary.append(OpenAICompatClient(
+                    nvidia_key,
+                    getattr(settings, "nvidia_model", "") or NVIDIA_MODEL,
+                    getattr(settings, "nvidia_base_url", "") or NVIDIA_BASE_URL,
+                ))
         self._start = 0
         self._role = role
         self._usage = usage
@@ -300,24 +412,27 @@ class GeminiPool:
     @property
     def available(self) -> bool:
         return any(getattr(c, "available", False)
-                   for c in self._clients + self._fallback)
+                   for c in self._clients + self._fallback + self._secondary)
 
     def _chain(self) -> list[tuple[Any, str]]:
         """Ordered (client, key_label) attempts: primary model per key, then
         fallback model per key. Rotates so key1/key2 alternate going first
         (load splitting); the fallback model always trails its key's primary.
         """
-        chain: list[tuple[Any, str]] = []
-        for i, client in enumerate(self._clients):
-            chain.append((client, f"key{i + 1}"))
-        for i, client in enumerate(self._fallback):
-            chain.append((client, f"key{i + 1}"))
-        step = len(self._clients)
+        primary = [(c, f"key{i + 1}") for i, c in enumerate(self._clients)]
+        fallback = [(c, f"key{i + 1}") for i, c in enumerate(self._fallback)]
+        step = len(primary)
+        shift = 0
         if step:
             shift = self._start % step
             self._start += 1
-            if shift:
-                chain = chain[shift:] + chain[:shift]
+        # Rotate WITHIN each model tier, never across them: the primary model on
+        # either key must outrank the fallback model, so a healthy key is never
+        # leapfrogged by the weaker model just because it was that call's turn
+        # to trail. (Rotating the combined list put a fallback model ahead of
+        # key1 on every odd call once a distinct fallback tier existed.)
+        chain: list[tuple[Any, str]] = primary[shift:] + primary[:shift]
+        chain += fallback[shift:] + fallback[:shift]
         if self._key_state is not None:
             # Circuit breaker: a key in cooldown (just hit its quota) moves to
             # the BACK of the chain, so the healthy key leads every attempt
@@ -326,15 +441,27 @@ class GeminiPool:
             cooling = [c for c in chain if not self._key_state.healthy(c[1])]
             if cooling:
                 chain = healthy + cooling
+        # Secondary provider trails every Gemini attempt. A parked one is
+        # skipped (same circuit breaker), so an exhausted free tier is not
+        # hammered on every call.
+        chain.extend(
+            (c, getattr(c, "key_label", "secondary"))
+            for c in self._secondary
+            if self._key_state is None
+            or self._key_state.healthy(getattr(c, "key_label", "secondary"))
+        )
         return chain
 
     async def complete(self, prompt: str) -> str:
-        if not self._clients and not self._fallback:
+        if not self._clients and not self._fallback and not self._secondary:
             return ""
         start = time.monotonic()
         last_label: str = "?"
         last_model: str = "?"
+        stalled_model: str | None = None
         for client, label in self._chain():
+            if (stalled_model is not None and getattr(client, "_model", None) == stalled_model):
+                continue  # the same model on another key just repeats the wait
             result = await client.complete(prompt)
             if result:
                 if self._key_state is not None:
@@ -353,6 +480,12 @@ class GeminiPool:
             if self._key_state is not None and kind == "quota":
                 # Park this key behind the healthy one until its cooldown passes.
                 self._key_state.on_quota(label)
+            if getattr(client, "timed_out", False):
+                # A stall belongs to the endpoint, not the key: in the December
+                # outage both keys hung on the same model. Remember it so the
+                # next attempt moves to the fallback model instead of paying
+                # the ceiling a second time for the same nothing.
+                stalled_model = getattr(client, "_model", None)
             if kind == "other":
                 break  # semantic failure — other keys/models fail identically
         if self._usage is not None:

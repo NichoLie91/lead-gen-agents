@@ -50,18 +50,31 @@ class Settings:
     # Second Gemini key: splits LLM load (round-robin across keys) and roughly
     # doubles the free-tier daily quota. Optional; everything works with one.
     gemini_api_key_2: str = ""
-    # gemini-flash-latest is an always-current alias; gemini-2.5-flash now
-    # returns 404 for new keys (2026-08). Pin a versioned model via
-    # GEMINI_MODEL when you need reproducibility.
-    gemini_model: str = "gemini-flash-latest"
-    # Per-job model tiers: BOTH default to gemini-flash-latest — the free-tier
-    # daily quota for gemini-3.5-flash is 20 req/day/project and was exhausted
-    # on 2026-08-07 (429 RESOURCE_EXHAUSTED on both keys), while the always-
-    # current alias kept working. Preview/pro models stay quota-blocked on
-    # free-tier keys. Override per role via GEMINI_MODEL_FAST / GEMINI_MODEL_PRO
+    # Fallback model tier, tried after the role's primary model across both
+    # keys. It MUST differ from the role models or the chain collapses to a
+    # single model: on 2026-12-02 the always-current alias answered 503
+    # UNAVAILABLE under load, every attempt hit the same saturated model, and
+    # with no secondary provider configured each call returned "". Pin a
+    # concrete model here (gemini-2.5-* now 404s for new keys) so one overloaded
+    # model can never silence the bot; override via GEMINI_MODEL. The lite alias
+    # is the reliable tier: on 2026-12-02 it answered in <1s while the alias 503'd
+    # or stalled and gemini-3.5-flash timed out past 45s.
+    gemini_model: str = "gemini-flash-lite-latest"
+    # Per-job model tiers: BOTH default to gemini-flash-latest — the always-
+    # current alias has the generous free-tier quota (the gemini-3.5-flash
+    # daily cap is 20 req/day/project and was exhausted 2026-08-07), so it
+    # leads. It is availability-fragile (503 under load), which is why the
+    # gemini_model tier below sits behind it as a real second model.
+    # Override per role via GEMINI_MODEL_FAST / GEMINI_MODEL_PRO
     # when a key has higher-tier access.
     gemini_model_fast: str = "gemini-flash-latest"  # quick judgment: Atlas/Scout/Enrichment/Followups/Inbound
     gemini_model_pro: str = "gemini-flash-latest"   # heavier writing: outreach drafts + Lead Agent brain
+    # Secondary LLM provider: an OpenAI-compatible chat endpoint (NVIDIA NIM by
+    # default). Tried LAST in the pool, only when no Gemini key can serve the
+    # call. Optional — empty keeps the chain Gemini-only.
+    nvidia_api_key: str = ""
+    nvidia_model: str = "deepseek-ai/deepseek-v4.1-flash"
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
     composio_api_key: str = ""
     # ZeroBounce email verification API key. When set, every email found during
     # enrichment is verified before being marked VERIFIED. Catches bounces,
@@ -115,9 +128,13 @@ class Settings:
             gemini_api_key_2=env.get("GEMINI_API_KEY_2", ""),
             # `or` guard: Actions sets these to "" when the repo variable is
             # unset, which env.get(default) would not catch.
-            gemini_model=(env.get("GEMINI_MODEL") or "gemini-flash-latest"),
+            gemini_model=(env.get("GEMINI_MODEL") or "gemini-flash-lite-latest"),
             gemini_model_fast=(env.get("GEMINI_MODEL_FAST") or "gemini-flash-latest"),
             gemini_model_pro=(env.get("GEMINI_MODEL_PRO") or "gemini-flash-latest"),
+            nvidia_api_key=env.get("NVIDIA_API_KEY", ""),
+            nvidia_model=(env.get("NVIDIA_MODEL") or "deepseek-ai/deepseek-v4.1-flash"),
+            nvidia_base_url=(env.get("NVIDIA_BASE_URL")
+                             or "https://integrate.api.nvidia.com/v1"),
             composio_api_key=env.get("COMPOSIO_API_KEY", ""),
             zerobounce_api_key=env.get("ZEROBOUNCE_API_KEY", ""),
             tavily_api_key=env.get("TAVILY_API_KEY", ""),

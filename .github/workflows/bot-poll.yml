@@ -48,9 +48,11 @@ jobs:
           COMPOSIO_API_KEY: ${{ secrets.COMPOSIO_API_KEY }}   # /status may read the sheet
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}       # free-text intent brain + LLM features
           GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}   # second key: load-splits LLM calls
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}              # repo variable, default gemini-flash-latest
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}                      # repo variable, default gemini-flash-lite-latest (fallback tier)
           GEMINI_MODEL_FAST: ${{ vars.GEMINI_MODEL_FAST }}   # repo variable, default gemini-flash-latest
           GEMINI_MODEL_PRO: ${{ vars.GEMINI_MODEL_PRO }}     # repo variable, default gemini-flash-latest
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}      # OpenAI-compatible fallback LLM
+          NVIDIA_MODEL: ${{ vars.NVIDIA_MODEL }}             # repo variable, optional
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           ADMIN_TELEGRAM_IDS: ${{ secrets.ADMIN_TELEGRAM_IDS }}
           GUEST_TELEGRAM_IDS: ${{ secrets.GUEST_TELEGRAM_IDS }}   # shared users (read-only); empty = just the admin
