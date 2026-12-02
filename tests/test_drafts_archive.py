@@ -11,6 +11,7 @@ Two queues the owner actually reads:
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 from src.core.config import Settings
 from src.pipeline import (
@@ -32,6 +33,13 @@ def _draft(i: int, created: str, status: str = "NEEDS_APPROVAL", lead: str = "")
 
 def _created(row: list) -> str:
     return row[DRAFTS_HEADER.index("Created")]
+
+
+def _days_ago(days: int) -> str:
+    """Fixture dates are relative to today: fixed 2026-10 dates let
+    DRAFTS_STALE_DAYS archive the whole fixture once the calendar moved on,
+    so a test about sent-row routing or the row cap rotted quietly."""
+    return (datetime.now(UTC).date() - timedelta(days=days)).isoformat()
 
 
 def _status(row: list) -> str:
@@ -89,11 +97,11 @@ def _pipe(tmp_path) -> Pipeline:
 def test_sent_rows_leave_the_drafts_tab(tmp_path):
     p = _pipe(tmp_path)
     asyncio.run(p.sheets.write_tab("Drafts", [
-        _draft(1, "2026-10-24", status="NEEDS_APPROVAL", lead="Pending One"),
-        _draft(2, "2026-10-23", status="SENT", lead="Already Sent"),
-        _draft(3, "2026-10-22", status="REJECTED", lead="Rejected One"),
+        _draft(1, _days_ago(1), status="NEEDS_APPROVAL", lead="Pending One"),
+        _draft(2, _days_ago(2), status="SENT", lead="Already Sent"),
+        _draft(3, _days_ago(3), status="REJECTED", lead="Rejected One"),
     ]))
-    p._drafts_rows = [_draft(4, "2026-10-25", lead="Fresh Draft")]
+    p._drafts_rows = [_draft(4, _days_ago(0), lead="Fresh Draft")]
 
     report: dict = {"metrics": {}}
     asyncio.run(p._flush_drafts(report))
@@ -110,8 +118,8 @@ def test_sent_rows_leave_the_drafts_tab(tmp_path):
 def test_forty_old_drafts_collapse_to_a_screenful(tmp_path):
     p = _pipe(tmp_path)
     asyncio.run(p.sheets.write_tab(
-        "Drafts", [_draft(i, "2026-10-01", lead=f"Old {i}") for i in range(40)]))
-    p._drafts_rows = [_draft(100, "2026-10-25", lead="Today")]
+        "Drafts", [_draft(i, _days_ago(30), lead=f"Old {i}") for i in range(40)]))
+    p._drafts_rows = [_draft(100, _days_ago(0), lead="Today")]
 
     asyncio.run(p._flush_drafts({"metrics": {}}))
 
@@ -123,11 +131,14 @@ def test_forty_old_drafts_collapse_to_a_screenful(tmp_path):
 
 def test_the_queue_is_capped_and_renumbered(tmp_path):
     p = _pipe(tmp_path)
+    # Dates relative to today: fixed 2026-10 dates let DRAFTS_STALE_DAYS archive
+    # the whole fixture once the calendar moved on, which is not what this test
+    # is about (it is about the cap), so it rotted quietly.
+    today = datetime.now(UTC).date()
+    created = [(today - timedelta(days=d)).isoformat() for d in range(1, 36)]
     asyncio.run(p.sheets.write_tab(
-        "Drafts",
-        [_draft(i, f"2026-10-{(i % 24) + 1:02d}", lead=f"Shop {i}")
-         for i in range(35)]))
-    p._drafts_rows = [_draft(200, "2026-10-25", lead="Newest")]
+        "Drafts", [_draft(i, created[i], lead=f"Shop {i}") for i in range(35)]))
+    p._drafts_rows = [_draft(200, today.isoformat(), lead="Newest")]
 
     asyncio.run(p._flush_drafts({"metrics": {}}))
 
@@ -135,7 +146,8 @@ def test_the_queue_is_capped_and_renumbered(tmp_path):
     rows = drafts[1:]
     assert len(rows) == DRAFTS_MAX_ROWS
     assert [r[0] for r in rows] == list(range(1, DRAFTS_MAX_ROWS + 1))
-    assert rows[0][1] == "Newest"
+    assert [r[1] for r in rows] == ["Newest"] + [f"Shop {i}"
+                                                 for i in range(DRAFTS_MAX_ROWS - 1)]
 
 
 # ---------- pipeline queue ----------
