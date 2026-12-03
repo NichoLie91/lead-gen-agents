@@ -82,6 +82,27 @@ def test_pool_role_picks_model(monkeypatch):
     ]
 
 
+def test_a_fallback_pointed_at_the_primary_model_keeps_a_second_tier(monkeypatch):
+    """The GEMINI_MODEL repo variable once held the pro model, so the pool built
+    a ONE-model chain and Telegram answered "Gemini is busy" for two days while
+    the lite alias was healthy. A config collision must not delete failover."""
+    captured: list[tuple[str, str]] = []
+
+    def fake_client(api_key: str, model: str):
+        captured.append((api_key, model))
+        return FakeClient(api_key)
+
+    monkeypatch.setattr("src.core.llm.GeminiClient", fake_client)
+    settings = Settings(gemini_api_key="k1", gemini_model="same-model",
+                        gemini_model_pro="same-model")
+    pool = GeminiPool(settings, role="pro")
+    assert captured == [
+        ("k1", "same-model"),
+        ("k1", "gemini-flash-lite-latest"),
+    ]
+    assert len(pool._chain()) == 2
+
+
 def test_pool_uses_only_configured_keys(monkeypatch):
     captured: list[str] = []
 
@@ -211,9 +232,40 @@ def test_a_stall_does_not_re_burn_the_ceiling_on_the_second_key():
     assert c.calls == 1
 
 
+class OverloadedClient(FakeClient):
+    """FakeClient refused with 503 UNAVAILABLE — Google's MODEL overload."""
+
+    def __init__(self, name: str, model: str = "gemini-flash-latest"):
+        super().__init__(name)
+        self._model = model
+        self.timed_out = False
+        self.model_unavailable = False
+
+    async def complete(self, prompt: str) -> str:
+        self.calls += 1
+        self.error_kind = "transient"
+        self.model_unavailable = True
+        self.last_error = "503 UNAVAILABLE high demand"
+        return ""
+
+
+def test_a_503_does_not_spend_the_second_key_on_the_same_model():
+    """A 503 is the MODEL being overloaded, not a bad key (quota comes back as
+    429, which still moves to the next key). In production key1 returned 503 in
+    8s and the pool then paid a full 20s ceiling on key2 for the same model."""
+    a, b = OverloadedClient("A"), OverloadedClient("B")
+    c = FakeClient("C")
+    c._model = "gemini-flash-lite-latest"
+    pool = GeminiPool(clients=[a, b], fallback_clients=[c])
+    assert asyncio.run(pool.complete("x")) == "C:ok"
+    assert a.calls == 1
+    assert b.calls == 0, "the sibling key hits the same overloaded model"
+    assert c.calls == 1
+
+
 def test_a_fast_error_still_tries_the_second_key():
-    """Only a stall skips the sibling key: an instant 503 is worth one retry,
-    and it costs no waiting time."""
+    """A KEY-level transient (transport error, 500) still gets one retry on the
+    other key: only a model-level failure skips the sibling."""
     a = FailClient("A", error_kind="transient", fail_times=1)
     b = FailClient("B", fail_times=0)
     a._model = b._model = "gemini-flash-latest"

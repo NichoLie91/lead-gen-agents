@@ -33,6 +33,13 @@ LLM_TIMEOUT_SEC = 20.0
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 NVIDIA_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 
+# Last-resort model for the fallback tier. A tier whose model equals the
+# primary's is not a tier: it repeats the same outage. That happened for real —
+# the GEMINI_MODEL repo variable was pointed at the pro model, the pool built a
+# ONE-model chain, and Telegram answered "Gemini is busy" for two days while
+# this alias was answering in 0.5s. Config mistakes must not delete failover.
+SAFE_FALLBACK_MODEL = "gemini-flash-lite-latest"
+
 
 def classify_gemini_error(exc: Exception) -> str:
     """Categorize a google-genai failure for the pool's fallback chain.
@@ -55,6 +62,22 @@ def classify_gemini_error(exc: Exception) -> str:
                                "deadline", "timeout", "temporarily")):
         return "transient"
     return "other"
+
+
+def _model_overloaded(exc: Exception) -> bool:
+    """True when Google refused the MODEL (503 UNAVAILABLE), not the key.
+
+    The sibling key hits the same overloaded model, so retrying it only spends
+    another timeout: on 2026-12-02 key1 returned 503 in 8s and key2 then burned
+    the full 20s ceiling on the very same model before failover could move on.
+    """
+    text = str(exc).lower()
+    if any(s in text for s in ("429", "resource_exhausted", "quota", "rate limit")):
+        return False  # quota IS key-level: the sibling key must still be tried
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code == 503:
+        return True
+    return "503" in text or "unavailable" in text
 
 
 def classify_openai_error(exc: Exception) -> str:
@@ -86,10 +109,11 @@ class GeminiClient:
         self._model = model
         self._client = None
         # Failure classification from the last call, for the pool's chain.
-        # `timed_out` separates a stall (the MODEL never answered) from an
-        # instant error (429/503), so the pool can stop paying the ceiling
-        # again on the sibling key for the same model.
+        # `timed_out` / `model_unavailable` mean the MODEL is the problem (stall
+        # or 503 overload), not the key, so the pool can stop paying the ceiling
+        # again on the sibling key for that same model.
         self.timed_out = False
+        self.model_unavailable = False
         self.last_error: str | None = None
         self.error_kind: str | None = None
         if api_key:
@@ -108,6 +132,7 @@ class GeminiClient:
         self.last_error = None
         self.error_kind = None
         self.timed_out = False
+        self.model_unavailable = False
         if not self._client:
             return ""
         try:
@@ -134,6 +159,7 @@ class GeminiClient:
         except Exception as exc:  # quota (429), model 404, transient — pool retries
             self.last_error = str(exc)[:300]
             self.error_kind = classify_gemini_error(exc)
+            self.model_unavailable = _model_overloaded(exc)
             log.warning("Gemini call failed (%s): %s", self.error_kind, self.last_error)
             return ""
 
@@ -348,7 +374,8 @@ class GeminiPool:
     Fallback chain (per logical call, in order):
         1. primary model on key1 -> key2      (role model: fast / pro)
         2. fallback model on key1 -> key2     (always-current alias,
-           ``gemini_model``) — skipped when it equals the primary model
+           ``gemini_model``; re-pointed at ``SAFE_FALLBACK_MODEL`` when the
+           config sets it to the primary model, so the tier never vanishes)
     It advances to the next attempt on quota (429), unknown-model 404 and
     transient errors, so a quota-exhausted key or model can never silence the
     bot. A semantic error (``other``) stops the chain immediately — retrying
@@ -387,6 +414,15 @@ class GeminiPool:
                        else settings.gemini_model_fast)
             self._clients = [GeminiClient(k, primary) for k in keys]
             fallback = getattr(settings, "gemini_model", "") or ""
+            if fallback == primary and primary != SAFE_FALLBACK_MODEL:
+                # Do not collapse to a single-tier chain just because an env
+                # var / repo variable pointed the fallback at the primary.
+                log.warning(
+                    "GEMINI_MODEL equals the %s model (%s); keeping %s as the "
+                    "fallback tier so failover still has a second model",
+                    role, primary, SAFE_FALLBACK_MODEL,
+                )
+                fallback = SAFE_FALLBACK_MODEL
             if fallback and fallback != primary:
                 self._fallback = [GeminiClient(k, fallback) for k in keys]
             else:
@@ -458,9 +494,9 @@ class GeminiPool:
         start = time.monotonic()
         last_label: str = "?"
         last_model: str = "?"
-        stalled_model: str | None = None
+        dead_model: str | None = None
         for client, label in self._chain():
-            if (stalled_model is not None and getattr(client, "_model", None) == stalled_model):
+            if dead_model is not None and getattr(client, "_model", None) == dead_model:
                 continue  # the same model on another key just repeats the wait
             result = await client.complete(prompt)
             if result:
@@ -480,12 +516,14 @@ class GeminiPool:
             if self._key_state is not None and kind == "quota":
                 # Park this key behind the healthy one until its cooldown passes.
                 self._key_state.on_quota(label)
-            if getattr(client, "timed_out", False):
-                # A stall belongs to the endpoint, not the key: in the December
-                # outage both keys hung on the same model. Remember it so the
-                # next attempt moves to the fallback model instead of paying
-                # the ceiling a second time for the same nothing.
-                stalled_model = getattr(client, "_model", None)
+            if (getattr(client, "timed_out", False)
+                    or getattr(client, "model_unavailable", False)):
+                # A stall or a 503 belongs to the MODEL, not the key: in the
+                # December outage both keys hung on (or were refused by) the
+                # same model. Remember it so the next attempt moves to the
+                # fallback model instead of paying the ceiling a second time
+                # for the same nothing.
+                dead_model = getattr(client, "_model", None)
             if kind == "other":
                 break  # semantic failure — other keys/models fail identically
         if self._usage is not None:
