@@ -1,6 +1,6 @@
 {
   "cursor": 4,
-  "awaiting_confirm": true,
+  "awaiting_confirm": false,
   "done": [
     "eb60123fe4e35eca2cbd0327e7622b864dc445665a095a493de112e6dc673d68",
     "7e092d70c58123161fa88edd9e0f7609af302b587403232e3615cf77cf987b61",
@@ -282,7 +282,7 @@
   },
   "batches": 1,
   "last_batch_date": "2026-10-27",
-  "force_next": false,
+  "force_next": true,
   "last_skips": {
     "clean": 3,
     "unreachable": 3
