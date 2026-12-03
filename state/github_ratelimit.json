@@ -1,1 +1,1 @@
-{"version": 1, "updated_at": 1796290188.0083458, "ceiling_per_hour": 4000, "bucket_tokens": 3994.5731, "last_refill_ts": 1796290188.0083408, "server": {"limit": null, "remaining": null, "reset": null, "seen": false}, "secondary": [[1796290187.4925644, 1], [1796290188.0083408, 5]]}
+{"version": 1, "updated_at": 1796317743.6195953, "ceiling_per_hour": 4000, "bucket_tokens": 3989.5731, "last_refill_ts": 1796290188.0083408, "server": {"limit": null, "remaining": null, "reset": null, "seen": false}, "secondary": [[1796317743.6195886, 5]]}
