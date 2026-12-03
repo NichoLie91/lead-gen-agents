@@ -27,6 +27,16 @@ log = logging.getLogger(__name__)
 # 90s on the SAME stalled model before the fallback model got a turn.
 LLM_TIMEOUT_SEC = 20.0
 
+# API surface for every model call. google-genai >=3 defaults to ``v1``, and the
+# always-current ``-latest`` aliases do not exist there: each call answers
+# 404 NOT_FOUND ("models/gemini-flash-latest is not found for API version v1")
+# in ~80ms, so the whole chain — both keys, both tiers — fails instantly and
+# Telegram says "Gemini is busy" while the models are perfectly healthy. That
+# is exactly what happened on 2026-12-03: requirements.txt allows any 1.x+, CI
+# installed 3.7.0, local dev still had 2.16.0 (v1beta default) and worked.
+# Pin the surface the aliases live on instead of trusting the SDK default.
+GEMINI_API_VERSION = "v1beta"
+
 # Secondary provider: NVIDIA NIM exposes an OpenAI-compatible chat surface.
 # Called over plain HTTP (httpx is already a dependency) so this repo keeps a
 # single HTTP client instead of pulling in the openai SDK.
@@ -120,7 +130,10 @@ class GeminiClient:
             try:
                 from google import genai  # type: ignore[import-not-found]
 
-                self._client = genai.Client(api_key=api_key)
+                self._client = genai.Client(
+                    api_key=api_key,
+                    http_options={"api_version": GEMINI_API_VERSION},
+                )
             except ImportError:
                 log.warning("google-genai not installed; LLM features offline")
 

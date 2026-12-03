@@ -392,6 +392,30 @@ def test_settings_load_key2_and_role_models():
     assert s.gemini_model_pro == "gemini-flash-latest"
 
 
+# ---------- the SDK's default API surface must be pinned ----------
+
+def test_the_gemini_client_pins_the_api_surface_the_model_aliases_live_on(monkeypatch):
+    """google-genai >=3 defaults to v1, where no "-latest" alias exists. Every
+    call then 404s in ~80ms, the whole chain (both keys, both tiers) dies, and
+    Telegram answers "Gemini is busy" while the models are healthy. That is
+    what CI hit on 2026-12-03: it installed 3.7.0 while local dev still had the
+    2.16.0 (v1beta) default."""
+    import pytest
+
+    from src.core import llm
+
+    genai = pytest.importorskip("google.genai")
+    captured: dict = {}
+
+    class FakeGenaiClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(genai, "Client", FakeGenaiClient)
+    assert llm.GeminiClient("k1", "gemini-flash-latest").available
+    assert captured["http_options"]["api_version"] == "v1beta"
+
+
 # ---------- a stalled call must not hang the caller ----------
 
 def test_a_stalled_gemini_call_times_out_instead_of_hanging(monkeypatch):
