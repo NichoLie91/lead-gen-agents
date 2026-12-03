@@ -1,7 +1,6 @@
 {
   "key1": {
-    "failures": 8,
-    "cooldown_until": 1793019286.365252
+    "failures": 0
   },
   "key2": {
     "failures": 6,
